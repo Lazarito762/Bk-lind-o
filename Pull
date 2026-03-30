@@ -1,0 +1,669 @@
+script.lua-- Variáveis globais
+local player = game.Players.LocalPlayer
+local workspace = game:GetWorkspace()
+local runService = game:GetService("RunService")
+local userInput = game:GetService("UserInputService")
+local virtualInput = game:GetService("VirtualInputManager")
+
+-- Estados dos toggles
+local autoEatEnabled = false
+local safeModeEnabled = false
+local xrayFossilEnabled = false
+local xrayPlayersEnabled = false
+local xrayDinosEnabled = false
+local autoCollectEnabled = false
+
+-- Tabelas de objetos
+local highlightObjects = {}
+local autoCollectTask = nil
+local autoEatTask = nil
+local healthConnection = nil
+
+-- ========== FUNÇÕES AUXILIARES ==========
+
+local function getCharacter()
+    return player.Character or player.CharacterAdded:Wait()
+end
+
+local function getHumanoid()
+    local char = getCharacter()
+    return char and char:FindFirstChild("Humanoid")
+end
+
+local function getRoot()
+    local char = getCharacter()
+    return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Head"))
+end
+
+local function sendNotification(title, text, duration)
+    duration = duration or 3
+    local notif = Instance.new("ScreenGui")
+    notif.Name = "Notification"
+    notif.Parent = player:WaitForChild("PlayerGui")
+    
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 300, 0, 60)
+    frame.Position = UDim2.new(0.5, -150, 0.85, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    frame.BorderSizePixel = 1
+    frame.BorderColor3 = Color3.fromRGB(255, 140, 0)
+    frame.Parent = notif
+    
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = frame
+    
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size = UDim2.new(1, 0, 0, 25)
+    titleLabel.Position = UDim2.new(0, 5, 0, 0)
+    titleLabel.Text = title
+    titleLabel.TextColor3 = Color3.fromRGB(255, 140, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.TextSize = 14
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.Parent = frame
+    
+    local textLabel = Instance.new("TextLabel")
+    textLabel.Size = UDim2.new(1, -10, 0, 30)
+    textLabel.Position = UDim2.new(0, 5, 0, 25)
+    textLabel.Text = text
+    textLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    textLabel.BackgroundTransparency = 1
+    textLabel.Font = Enum.Font.Gotham
+    textLabel.TextSize = 12
+    textLabel.TextWrapped = true
+    textLabel.Parent = frame
+    
+    task.wait(duration)
+    notif:Destroy()
+end
+
+-- ========== SISTEMA DE FÓSSEIS ==========
+
+local fossilTypes = {
+    Small = {keywords = {"SmallFossil","Small","FossilSmall","small"}, value = 15, name = "Pequeno"},
+    Medium = {keywords = {"MediumFossil","Medium","FossilMedium","medium"}, value = 60, name = "Médio"},
+    Large = {keywords = {"LargeFossil","Large","FossilLarge","large"}, value = 150, name = "Grande"},
+    TRex = {keywords = {"TRexFossil","T-RexFossil","RexFossil","trex","trexfossil"}, value = 2000, name = "T-Rex"},
+    Triceratops = {keywords = {"TriceratopsFossil","TriFossil","triceratops"}, value = 10000, name = "Triceratops"}
+}
+
+local function getAllFossils()
+    local fossils = {}
+    local descendants = workspace:GetDescendants()
+    for i = 1, #descendants do
+        local v = descendants[i]
+        if v:IsA("BasePart") and v.Name then
+            local nameLower = string.lower(v.Name)
+            for t, data in pairs(fossilTypes) do
+                for j = 1, #data.keywords do
+                    if string.find(nameLower, string.lower(data.keywords[j])) then
+                        table.insert(fossils, {
+                            part = v, 
+                            type = t, 
+                            value = data.value, 
+                            name = data.name,
+                            position = v.Position
+                        })
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return fossils
+end
+
+local function collectAllFossils()
+    local fossils = getAllFossils()
+    local counts = {Small = 0, Medium = 0, Large = 0, TRex = 0, Triceratops = 0}
+    local totalValue = 0
+    
+    for i = 1, #fossils do
+        local f = fossils[i]
+        if f.part and f.part.Parent then
+            counts[f.type] = counts[f.type] + 1
+            totalValue = totalValue + f.value
+            f.part:Destroy()
+        end
+    end
+    
+    if totalValue > 0 then
+        local stats = player:FindFirstChild("leaderstats")
+        if stats and stats:FindFirstChild("Amber") then
+            stats.Amber.Value = stats.Amber.Value + totalValue
+        end
+        sendNotification("✅ Coleta Automática", string.format("Coletados %d fósseis! +%d Âmbar", #fossils, totalValue), 3)
+    else
+        sendNotification("⚠️ Sem Fósseis", "Nenhum fóssil encontrado no mapa!", 2)
+    end
+    
+    return #fossils, counts, totalValue
+end
+
+local function getFossilsByType(typeKey)
+    local all = getAllFossils()
+    local filtered = {}
+    for i = 1, #all do
+        if all[i].type == typeKey then
+            table.insert(filtered, all[i])
+        end
+    end
+    return filtered
+end
+
+local function findNearestFossil(typeKey)
+    local fossils = getFossilsByType(typeKey)
+    if #fossils == 0 then return nil end
+    local root = getRoot()
+    if not root then return nil end
+    local nearest = nil
+    local nearestDist = math.huge
+    for i = 1, #fossils do
+        local dist = (root.Position - fossils[i].position).Magnitude
+        if dist < nearestDist then
+            nearestDist = dist
+            nearest = fossils[i]
+        end
+    end
+    return nearest
+end
+
+local function teleportToFossil(typeKey)
+    local fossil = findNearestFossil(typeKey)
+    if not fossil then
+        local typeName = fossilTypes[typeKey] and fossilTypes[typeKey].name or typeKey
+        sendNotification("❌ Teleporte", string.format("Nenhum fóssil %s encontrado!", typeName), 2)
+        return false
+    end
+    local root = getRoot()
+    if root then
+        root.CFrame = CFrame.new(fossil.position + Vector3.new(0, 3, 0))
+        sendNotification("✅ Teleporte", string.format("Teleportado para fóssil %s!", fossil.name), 2)
+        return true
+    end
+    return false
+end
+
+-- ========== AUTO COMER/BEBER ==========
+
+local function autoEatDrink()
+    local hum = getHumanoid()
+    if not hum then return end
+    
+    -- Método 1: Simular tecla E
+    pcall(function()
+        virtualInput:SendKeyEvent(true, "E", false, game)
+        task.wait(0.05)
+        virtualInput:SendKeyEvent(false, "E", false, game)
+    end)
+    
+    -- Método 2: Disparar evento de contexto
+    pcall(function()
+        local contextAction = game:GetService("ContextActionService")
+        if contextAction then
+            contextAction:Fire("Eat", true)
+        end
+    end)
+    
+    -- Método 3: Forçar atributos
+    hum:SetAttribute("Hunger", 100)
+    hum:SetAttribute("Thirst", 100)
+    
+    -- Método 4: Se tiver Humanoid, restaurar saúde também
+    if hum.Health < hum.MaxHealth then
+        hum.Health = hum.MaxHealth
+    end
+end
+
+local function startAutoEat()
+    if autoEatTask then return end
+    autoEatTask = runService.Heartbeat:Connect(function()
+        if autoEatEnabled then
+            autoEatDrink()
+            task.wait(5)
+        end
+    end)
+end
+
+local function stopAutoEat()
+    if autoEatTask then
+        autoEatTask:Disconnect()
+        autoEatTask = nil
+    end
+end
+
+-- ========== SAFE MODE ==========
+
+local function toggleSafeMode()
+    safeModeEnabled = not safeModeEnabled
+    local hum = getHumanoid()
+    if not hum then return end
+    
+    if safeModeEnabled then
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+            hum.Health = hum.MaxHealth
+        end)
+        
+        if healthConnection then healthConnection:Disconnect() end
+        healthConnection = hum.HealthChanged:Connect(function()
+            if safeModeEnabled and hum and hum.Health < hum.MaxHealth then
+                hum.Health = hum.MaxHealth
+            end
+        end)
+        sendNotification("🛡️ Safe Mode", "ATIVADO - Você está imune a dano!", 2)
+    else
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true)
+        end)
+        if healthConnection then
+            healthConnection:Disconnect()
+            healthConnection = nil
+        end
+        sendNotification("🛡️ Safe Mode", "DESATIVADO - Você pode tomar dano!", 2)
+    end
+    return safeModeEnabled
+end
+
+-- ========== AUTO COLETA ==========
+
+local function startAutoCollect()
+    if autoCollectTask then return end
+    autoCollectTask = runService.Heartbeat:Connect(function()
+        if autoCollectEnabled then
+            collectAllFossils()
+            task.wait(3)
+        end
+    end)
+end
+
+local function stopAutoCollect()
+    if autoCollectTask then
+        autoCollectTask:Disconnect()
+        autoCollectTask = nil
+    end
+end
+
+-- ========== X-RAY SYSTEM ==========
+
+local function createHighlight(obj, color, transparency)
+    local highlight = Instance.new("Highlight")
+    highlight.FillColor = color
+    highlight.FillTransparency = transparency or 0.5
+    highlight.OutlineColor = Color3.fromRGB(255, 200, 0)
+    highlight.OutlineTransparency = 0.3
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = obj
+    return highlight
+end
+
+local function createBillboard(obj, text, textColor)
+    local billboard = Instance.new("BillboardGui")
+    billboard.Size = UDim2.new(0, 200, 0, 40)
+    billboard.StudsOffset = Vector3.new(0, 3, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Parent = obj
+    
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = textColor or Color3.fromRGB(255, 200, 100)
+    label.TextStrokeTransparency = 0.3
+    label.TextScaled = true
+    label.Font = Enum.Font.GothamBold
+    label.Parent = billboard
+    
+    return billboard
+end
+
+local function clearXRay()
+    for obj, data in pairs(highlightObjects) do
+        pcall(function()
+            if data.highlight then data.highlight:Destroy() end
+            if data.billboard then data.billboard:Destroy() end
+        end)
+    end
+    highlightObjects = {}
+end
+
+local function updateXRayFossils()
+    if not xrayFossilEnabled then return end
+    local fossils = getAllFossils()
+    for i = 1, #fossils do
+        local f = fossils[i]
+        if f.part and not highlightObjects[f.part] then
+            local color = Color3.fromRGB(255, 140, 0)
+            if f.type == "TRex" then
+                color = Color3.fromRGB(255, 100, 0)
+            elseif f.type == "Triceratops" then
+                color = Color3.fromRGB(0, 255, 200)
+            end
+            local highlight = createHighlight(f.part, color, 0.4)
+            local billboard = createBillboard(f.part, string.format("🦴 %s Fóssil (+%d)", f.name, f.value), Color3.fromRGB(255, 140, 0))
+            highlightObjects[f.part] = {highlight = highlight, billboard = billboard}
+        end
+    end
+end
+
+local function updateXRayPlayers()
+    if not xrayPlayersEnabled then return end
+    local players = game.Players:GetPlayers()
+    for i = 1, #players do
+        local p = players[i]
+        if p ~= player and p.Character then
+            local char = p.Character
+            local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Head")
+            if root and not highlightObjects[root] then
+                local hum = char:FindFirstChild("Humanoid")
+                local healthText = "❤️ ?/?"
+                if hum then
+                    healthText = string.format("❤️ %.0f/%.0f", hum.Health, hum.MaxHealth)
+                end
+                local highlight = createHighlight(root, Color3.fromRGB(0, 150, 255), 0.5)
+                local billboard = createBillboard(root, string.format("%s\n%s", p.Name, healthText), Color3.fromRGB(0, 200, 255))
+                highlightObjects[root] = {highlight = highlight, billboard = billboard}
+            end
+        end
+    end
+end
+
+local function updateXRayDinos()
+    if not xrayDinosEnabled then return end
+    local players = game.Players:GetPlayers()
+    for i = 1, #players do
+        local p = players[i]
+        if p ~= player and p.Character then
+            local char = p.Character
+            local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Head")
+            local key = "dino_" .. p.Name
+            if root and not highlightObjects[key] then
+                local hum = char:FindFirstChild("Humanoid")
+                local healthText = "❤️ ?/?"
+                if hum then
+                    healthText = string.format("❤️ %.0f/%.0f", hum.Health, hum.MaxHealth)
+                end
+                local dinoName = string.upper(char.Name or "DINOSSAURO")
+                local highlight = createHighlight(root, Color3.fromRGB(200, 0, 0), 0.4)
+                local billboard = createBillboard(root, string.format("🦖 %s\n%s", dinoName, healthText), Color3.fromRGB(255, 80, 80))
+                highlightObjects[key] = {highlight = highlight, billboard = billboard}
+            end
+        end
+    end
+end
+
+local function refreshXRay()
+    clearXRay()
+    if xrayFossilEnabled then updateXRayFossils() end
+    if xrayPlayersEnabled then updateXRayPlayers() end
+    if xrayDinosEnabled then updateXRayDinos() end
+end
+
+-- ========== CRIAÇÃO DA UI ==========
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PriorExtinctionGUI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, 350, 0, 580)
+main.Position = UDim2.new(0.5, -175, 0.5, -290)
+main.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+main.BackgroundTransparency = 0.05
+main.BorderSizePixel = 2
+main.BorderColor3 = Color3.fromRGB(255, 140, 0)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Active = true
+main.Draggable = true
+main.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 16)
+corner.Parent = main
+
+local shadow = Instance.new("UIShadow")
+shadow.Parent = main
+
+-- Título
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 45)
+title.Text = "🦕 PRIOR EXTINCTION 2026 🦴"
+title.TextColor3 = Color3.fromRGB(255, 140, 0)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 18
+title.Parent = main
+
+-- Botão fechar
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 32, 0, 32)
+closeBtn.Position = UDim2.new(1, -38, 0, 8)
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = Color3.fromRGB(255, 100, 100)
+closeBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 18
+closeBtn.Parent = main
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 8)
+closeCorner.Parent = closeBtn
+
+closeBtn.MouseButton1Click:Connect(function()
+    screenGui.Enabled = not screenGui.Enabled
+end)
+
+-- Função para criar botão normal
+local function createButton(parent, text, yPos, color, onClick)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.92, 0, 0, 40)
+    btn.Position = UDim2.new(0.04, 0, 0, yPos)
+    btn.Text = text
+    btn.BackgroundColor3 = color or Color3.fromRGB(35, 35, 42)
+    btn.TextColor3 = Color3.fromRGB(255, 200, 120)
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 14
+    btn.Parent = parent
+    
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    btnCorner.Parent = btn
+    
+    btn.MouseEnter:Connect(function()
+        btn.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+    end)
+    btn.MouseLeave:Connect(function()
+        btn.BackgroundColor3 = color or Color3.fromRGB(35, 35, 42)
+    end)
+    btn.MouseButton1Click:Connect(onClick)
+    return btn
+end
+
+-- Função para criar botão toggle
+local function createToggleButton(parent, text, yPos, getState, onToggle)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.92, 0, 0, 40)
+    btn.Position = UDim2.new(0.04, 0, 0, yPos)
+    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+    btn.TextColor3 = Color3.fromRGB(255, 200, 120)
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 14
+    btn.Parent = parent
+    
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 8)
+    btnCorner.Parent = btn
+    
+    local update = function()
+        local state = getState()
+        btn.Text = text .. (state and " ✅" or " ❌")
+        if state then
+            btn.BackgroundColor3 = Color3.fromRGB(0, 100, 0)
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(100, 0, 0)
+        end
+    end
+    
+    btn.MouseEnter:Connect(function()
+        local state = getState()
+        if state then
+            btn.BackgroundColor3 = Color3.fromRGB(0, 130, 0)
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(130, 0, 0)
+        end
+    end)
+    btn.MouseLeave:Connect(function()
+        local state = getState()
+        if state then
+            btn.BackgroundColor3 = Color3.fromRGB(0, 100, 0)
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(100, 0, 0)
+        end
+    end)
+    btn.MouseButton1Click:Connect(function()
+        onToggle()
+        update()
+    end)
+    update()
+    return btn
+end
+
+-- Seção 1: COLEÇÃO
+local section1 = Instance.new("TextLabel")
+section1.Size = UDim2.new(1, 0, 0, 28)
+section1.Position = UDim2.new(0, 0, 0, 50)
+section1.Text = "📦 COLEÇÃO"
+section1.TextColor3 = Color3.fromRGB(255, 140, 0)
+section1.BackgroundTransparency = 1
+section1.Font = Enum.Font.GothamBold
+section1.TextSize = 14
+section1.Parent = main
+
+local collectBtn = createButton(main, "🔨 COLETAR TODOS OS FÓSSEIS", 82, Color3.fromRGB(0, 80, 0), function()
+    collectAllFossils()
+end)
+
+local autoCollectBtn = createToggleButton(main, "🔄 AUTO COLETAR", 126, function() return autoCollectEnabled end, function()
+    autoCollectEnabled = not autoCollectEnabled
+    if autoCollectEnabled then
+        startAutoCollect()
+        sendNotification("🔄 Auto Coletar", "ATIVADO - Coletando fósseis automaticamente!", 2)
+    else
+        stopAutoCollect()
+        sendNotification("🔄 Auto Coletar", "DESATIVADO", 2)
+    end
+end)
+
+-- Seção 2: SEGURANÇA
+local section2 = Instance.new("TextLabel")
+section2.Size = UDim2.new(1, 0, 0, 28)
+section2.Position = UDim2.new(0, 0, 0, 176)
+section2.Text = "🛡️ SEGURANÇA"
+section2.TextColor3 = Color3.fromRGB(255, 140, 0)
+section2.BackgroundTransparency = 1
+section2.Font = Enum.Font.GothamBold
+section2.TextSize = 14
+section2.Parent = main
+
+local autoEatBtn = createToggleButton(main, "🍖 AUTO COMER/BEBER", 208, function() return autoEatEnabled end, function()
+    autoEatEnabled = not autoEatEnabled
+    if autoEatEnabled then
+        startAutoEat()
+        sendNotification("🍖 Auto Comer/Beber", "ATIVADO - Mantendo fome e sede no máximo!", 2)
+    else
+        stopAutoEat()
+        sendNotification("🍖 Auto Comer/Beber", "DESATIVADO", 2)
+    end
+end)
+
+local safeModeBtn = createToggleButton(main, "🛡️ SAFE MODE", 252, function() return safeModeEnabled end, function()
+    toggleSafeMode()
+end)
+
+-- Seção 3: X-RAY
+local section3 = Instance.new("TextLabel")
+section3.Size = UDim2.new(1, 0, 0, 28)
+section3.Position = UDim2.new(0, 0, 0, 302)
+section3.Text = "🔮 VISÃO X-RAY"
+section3.TextColor3 = Color3.fromRGB(255, 140, 0)
+section3.BackgroundTransparency = 1
+section3.Font = Enum.Font.GothamBold
+section3.TextSize = 14
+section3.Parent = main
+
+local xrayFossilBtn = createToggleButton(main, "🦴 X-RAY FÓSSEIS", 334, function() return xrayFossilEnabled end, function()
+    xrayFossilEnabled = not xrayFossilEnabled
+    refreshXRay()
+    if xrayFossilEnabled then
+        sendNotification("🔮 X-Ray Fósseis", "ATIVADO - Fósseis visíveis através das paredes!", 2)
+    else
+        sendNotification("🔮 X-Ray Fósseis", "DESATIVADO", 2)
+    end
+end)
+
+local xrayPlayersBtn = createToggleButton(main, "👥 X-RAY PLAYERS", 378, function() return xrayPlayersEnabled end, function()
+    xrayPlayersEnabled = not xrayPlayersEnabled
+    refreshXRay()
+    if xrayPlayersEnabled then
+        sendNotification("🔮 X-Ray Players", "ATIVADO - Players visíveis através das paredes!", 2)
+    else
+        sendNotification("🔮 X-Ray Players", "DESATIVADO", 2)
+    end
+end)
+
+local xrayDinosBtn = createToggleButton(main, "🦖 X-RAY DINOSSAUROS", 422, function() return xrayDinosEnabled end, function()
+    xrayDinosEnabled = not xrayDinosEnabled
+    refreshXRay()
+    if xrayDinosEnabled then
+        sendNotification("🔮 X-Ray Dinossauros", "ATIVADO - Dinossauros visíveis através das paredes!", 2)
+    else
+        sendNotification("🔮 X-Ray Dinossauros", "DESATIVADO", 2)
+    end
+end)
+
+-- Seção 4: TELEPORTE
+local section4 = Instance.new("TextLabel")
+section4.Size = UDim2.new(1, 0, 0, 28)
+section4.Position = UDim2.new(0, 0, 0, 472)
+section4.Text = "🚀 TELEPORTE"
+section4.TextColor3 = Color3.fromRGB(255, 140, 0)
+section4.BackgroundTransparency = 1
+section4.Font = Enum.Font.GothamBold
+section4.TextSize = 14
+section4.Parent = main
+
+local tpSmall = createButton(main, "🔸 TP FÓSSIL PEQUENO (15)", 504, Color3.fromRGB(80, 60, 0), function()
+    teleportToFossil("Small")
+end)
+
+local tpMedium = createButton(main, "🔶 TP FÓSSIL MÉDIO (60)", 548, Color3.fromRGB(80, 60, 0), function()
+    teleportToFossil("Medium")
+end)
+
+-- Ajuste de altura para caber mais botões
+main.Size = UDim2.new(0, 350, 0, 600)
+
+local tpLarge = createButton(main, "🔴 TP FÓSSIL GRANDE (150)", 592, Color3.fromRGB(80, 60, 0), function()
+    teleportToFossil("Large")
+end)
+
+-- ========== LOOP DE ATUALIZAÇÃO X-RAY ==========
+
+runService.Heartbeat:Connect(function()
+    if xrayFossilEnabled then
+        updateXRayFossils()
+    end
+    if xrayPlayersEnabled then
+        updateXRayPlayers()
+    end
+    if xrayDinosEnabled then
+        updateXRayDinos()
+    end
+end)
+
+-- ========== INICIALIZAÇÃO ==========
+
+sendNotification("🦕 Prior Extinction 2026", "Script carregado com sucesso!
